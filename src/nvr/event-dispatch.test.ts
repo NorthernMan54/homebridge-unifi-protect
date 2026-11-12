@@ -45,6 +45,7 @@ async function *streamOf<T>(items: readonly T[]): AsyncGenerator<T> {
 interface DeliveryCall {
 
   action?: string;
+  tripMotion?: boolean;
   button?: string;
   id: string;
   kind: "access" | "auth" | "button" | "doorbell" | "motion" | "tamper";
@@ -61,9 +62,9 @@ class RecordingDispatch extends ProtectEventDispatch {
 
   public readonly calls: DeliveryCall[] = [];
 
-  public override motionEventHandler(protectDevice: ProtectDevice, detectedObjects: string[] = [], metadata?: ProtectEventMetadata): void {
+  public override motionEventHandler(protectDevice: ProtectDevice, detectedObjects: string[] = [], metadata?: ProtectEventMetadata, tripMotion = true): void {
 
-    this.calls.push({ id: protectDevice.protectId, kind: "motion", metadata, objects: detectedObjects });
+    this.calls.push({ id: protectDevice.protectId, kind: "motion", metadata, objects: detectedObjects, ...(tripMotion ? {} : { tripMotion }) });
   }
 
   public override doorbellEventHandler(protectDevice: ProtectCamera): void {
@@ -104,9 +105,11 @@ interface DispatchOptions {
 // Build a mock camera projection carrying only the fields the router reads: identity, the camera model key (so cameraFor narrows to it), the smart-detection capability
 // arrays, the smart-detection hint, and an optional HKSV-recording handle. Defaults model the common case - a capable camera with smart detection enabled and recording
 // - so a test names only the axis it varies.
-const makeCamera = (id: string, options: { hksvRecording?: boolean; recordPresent?: boolean; smartCapable?: boolean; smartDetectEnabled?: boolean } = {}): unknown => {
+const makeCamera = (id: string, options: { hksvRecording?: boolean; recordPresent?: boolean; smartCapable?: boolean; smartDetectEnabled?: boolean;
+  smartMotionTypes?: string[]; } = {}): unknown => {
 
-  const { hksvRecording = true, recordPresent = true, smartCapable = true, smartDetectEnabled = true } = options;
+  const { hksvRecording = true, recordPresent = true, smartCapable = true, smartDetectEnabled = true,
+    smartMotionTypes = [ "animal", "face", "person", "vehicle" ] } = options;
 
   // The delivery handlers read the top-level protectId and cameraFor reads modelKey and recordPresent (the non-throwing identity / presence accessors), so the mock
   // exposes them all alongside the projection. protectId mirrors the projection's id, exactly as the production device's protectId reads through to its config id.
@@ -116,6 +119,7 @@ const makeCamera = (id: string, options: { hksvRecording?: boolean; recordPresen
     modelKey: "camera",
     protectId: id,
     recordPresent,
+    smartMotionTypes: (): ReadonlySet<string> => new Set(smartMotionTypes),
     stream: hksvRecording ? { hksv: { isRecording: true } } : undefined,
     ufp: { featureFlags: { smartDetectAudioTypes: [], smartDetectTypes: smartCapable ? ["person"] : [] }, id, modelKey: "camera" }
   };
@@ -186,6 +190,30 @@ describe("firehose router dispatch (real ProtectEventDispatch.run)", () => {
 
     assert.deepEqual(dispatch.calls, [{ id: "cam1", kind: "motion", metadata, objects: [ "person", "vehicle" ] }],
       "the smart detection is delivered as motion with its object types and metadata threaded through");
+  });
+
+  test("a smart detection of a type not selected for Motion.SmartDetect is delivered without tripping motion", async () => {
+
+    const devices = new Map<string, unknown>([[ "cam1", makeCamera("cam1", { smartMotionTypes: ["person"] }) ]]);
+    const events: TypedEvent[] = [{ at: 1, cameraId: "cam1", eventId: "e1", kind: "smartDetect", metadata: {}, objectTypes: ["vehicle"] }];
+    const { dispatch } = makeDispatch({ devices, events });
+
+    await dispatch.run(liveSignal());
+
+    assert.deepEqual(dispatch.calls, [{ id: "cam1", kind: "motion", metadata: {}, objects: ["vehicle"], tripMotion: false }],
+      "the vehicle still reaches the per-type sensors, but the motion sensor is left alone");
+  });
+
+  test("a smart detection of a selected type trips motion, including when it arrives only as a thumbnail", async () => {
+
+    const devices = new Map<string, unknown>([[ "cam1", makeCamera("cam1", { smartMotionTypes: ["person"] }) ]]);
+    const metadata = { detectedThumbnails: [{ type: "person" }] };
+    const events: TypedEvent[] = [{ at: 1, cameraId: "cam1", eventId: "e1", kind: "smartDetect", metadata, objectTypes: [] }];
+    const { dispatch } = makeDispatch({ devices, events });
+
+    await dispatch.run(liveSignal());
+
+    assert.deepEqual(dispatch.calls, [{ id: "cam1", kind: "motion", metadata, objects: [] }], "a person thumbnail trips motion");
   });
 
   test("filters \"motion\"-tagged thumbnails out of the delivered smart-detection metadata without mutating the source", async () => {
@@ -709,6 +737,19 @@ describe("smart-detection delivery (real ProtectEventDispatch.motionEventHandler
 
     assert.deepEqual(linesAt(log.entries, "info"), [ "Motion detected.", "Smart motion detected: Animal, Face, Person." ],
       "the three simultaneous detections coalesce onto one line rather than three");
+  });
+
+  test("an unselected smart type leaves MotionDetected untouched but still logs the detection", () => {
+
+    const accessory = makeTestAccessory();
+    const motion = accessory.addService(Service.MotionSensor, "Motion");
+
+    const { camera, dispatch, log } = makeMotionDispatch(accessory);
+
+    dispatch.motionEventHandler(camera, ["vehicle"], {}, false);
+
+    assert.equal(motion.getCharacteristic(Characteristic.MotionDetected).value, false, "the motion sensor did not trip");
+    assert.deepEqual(linesAt(log.entries, "info"), ["Smart motion detected: Vehicle."], "no bare motion line, only the smart detection");
   });
 
   test("logs a vehicle bare first, then re-logs it once as its metadata fills in", () => {

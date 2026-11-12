@@ -113,8 +113,13 @@ export class ProtectEventDispatch {
             break;
           }
 
+          // Only the detection types the user selected for Motion.SmartDetect trip the HomeKit motion sensor. Every type still reaches the contact and occupancy sensors.
+          const motionTypes = camera.smartMotionTypes();
+          const tripMotion = [ ...event.objectTypes, ...(metadata?.detectedThumbnails ?? []).map(thumbnail => thumbnail.type ?? "") ]
+            .some(type => motionTypes.has(type));
+
           this.publishDispatch(event.kind, event.cameraId);
-          this.motionEventHandler(camera, [...event.objectTypes], metadata);
+          this.motionEventHandler(camera, [...event.objectTypes], metadata, tripMotion);
 
           break;
         }
@@ -348,19 +353,20 @@ export class ProtectEventDispatch {
   }
 
   // Motion event processing from UniFi Protect.
-  public motionEventHandler(protectDevice: ProtectDevice, detectedObjects: string[] = [], metadata?: ProtectEventMetadata): void {
+  public motionEventHandler(protectDevice: ProtectDevice, detectedObjects: string[] = [], metadata?: ProtectEventMetadata, tripMotion = true): void {
 
     // Only proceed if a motion sensor service exists; the active/detectMotion gate is applied downstream in motionEventDelivery.
     const motionService = protectDevice.accessory.getService(this.hap.Service.MotionSensor);
 
     if(motionService) {
 
-      this.motionEventDelivery(protectDevice, motionService, detectedObjects, metadata);
+      this.motionEventDelivery(protectDevice, motionService, detectedObjects, metadata, tripMotion);
     }
   }
 
   // Motion event delivery to HomeKit.
-  private motionEventDelivery(protectDevice: ProtectDevice, motionService: Service, detectedObjects: string[], metadata: ProtectEventMetadata = {}): void {
+  private motionEventDelivery(protectDevice: ProtectDevice, motionService: Service, detectedObjects: string[], metadata: ProtectEventMetadata = {},
+    tripMotion = true): void {
 
     // If we have disabled motion events, we're done here.
     if(protectDevice.accessory.context.detectMotion === false) {
@@ -368,48 +374,53 @@ export class ProtectEventDispatch {
       return;
     }
 
-    // Only update HomeKit if we don't have a motion event inflight.
-    if(!this.eventTimers.has(protectDevice.id)) {
+    // A smart detection of a type the user did not select for motion skips the motion sensor entirely, and goes straight to the per-type sensors below.
+    if(tripMotion) {
 
-      // Trigger the motion event in HomeKit.
-      motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, true);
+      // Only update HomeKit if we don't have a motion event inflight.
+      if(!this.eventTimers.has(protectDevice.id)) {
 
-      // If we have a motion trigger switch configured, update it.
-      protectDevice.accessory.getServiceById(this.hap.Service.Switch, ProtectReservedNames.SWITCH_MOTION_TRIGGER)?.updateCharacteristic(this.hap.Characteristic.On, true);
+        // Trigger the motion event in HomeKit.
+        motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, true);
 
-      // Publish the motion event to MQTT, if the user has configured it.
-      this.nvr.mqtt?.publishGuarded(mqttTopic(protectDevice.mac, mqttTopics.motion.topic), "true");
+        // If we have a motion trigger switch configured, update it.
+        protectDevice.accessory.getServiceById(this.hap.Service.Switch, ProtectReservedNames.SWITCH_MOTION_TRIGGER)
+          ?.updateCharacteristic(this.hap.Characteristic.On, true);
 
-      // Log the event, if configured to do so.
-      if(protectDevice.hints.logMotion) {
+        // Publish the motion event to MQTT, if the user has configured it.
+        this.nvr.mqtt?.publishGuarded(mqttTopic(protectDevice.mac, mqttTopics.motion.topic), "true");
 
-        protectDevice.log.info("Motion detected.");
+        // Log the event, if configured to do so.
+        if(protectDevice.hints.logMotion) {
+
+          protectDevice.log.info("Motion detected.");
+        }
       }
+
+      // Reset our motion event after motionDuration. A motion event inside an inflight window re-arms its reset, which extends the window.
+      this.eventTimers.setTimeout(protectDevice.id, () => {
+
+        motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
+
+        // If we have a motion trigger switch configured, update it.
+        protectDevice.accessory.getServiceById(this.hap.Service.Switch, ProtectReservedNames.SWITCH_MOTION_TRIGGER)
+          ?.updateCharacteristic(this.hap.Characteristic.On, false);
+
+        protectDevice.log.debug("Resetting motion event.");
+
+        // The parent camera and its package camera publish motion on the same bare-MAC topic under independently-keyed windows, so whichever window ends LAST owns the
+        // terminal reset - the same sibling-ownership rule the package detach applies in doorbell.ts. A real device's id is its mac exactly and the package camera's id
+        // carries the ".PackageCamera" suffix (the identity contract in device.ts), so the sibling is the package id for a parent and the bare mac for the package; we
+        // hold the shared "false" while the sibling's own window is still inflight. The per-accessory HomeKit reset above stays unconditional - only this shared MQTT
+        // topic has the ownership question. With no package camera the sibling probe simply finds nothing, so a lone camera always publishes its reset.
+        const siblingId = (protectDevice.id === protectDevice.mac) ? packageCameraId(protectDevice.mac) : protectDevice.mac;
+
+        if(!this.hasInflightMotion(siblingId)) {
+
+          this.nvr.mqtt?.publishGuarded(mqttTopic(protectDevice.mac, mqttTopics.motion.topic), "false");
+        }
+      }, protectDevice.hints.motionDuration * 1000);
     }
-
-    // Reset our motion event after motionDuration. A motion event inside an inflight window re-arms its reset, which extends the window.
-    this.eventTimers.setTimeout(protectDevice.id, () => {
-
-      motionService.updateCharacteristic(this.hap.Characteristic.MotionDetected, false);
-
-      // If we have a motion trigger switch configured, update it.
-      protectDevice.accessory.getServiceById(this.hap.Service.Switch, ProtectReservedNames.SWITCH_MOTION_TRIGGER)
-        ?.updateCharacteristic(this.hap.Characteristic.On, false);
-
-      protectDevice.log.debug("Resetting motion event.");
-
-      // The parent camera and its package camera publish motion on the same bare-MAC topic under independently-keyed windows, so whichever window ends LAST owns the
-      // terminal reset - the same sibling-ownership rule the package detach applies in doorbell.ts. A real device's id is its mac exactly and the package camera's id
-      // carries the ".PackageCamera" suffix (the identity contract in device.ts), so the sibling is the package id for a parent and the bare mac for the package; we hold
-      // the shared "false" while the sibling's own window is still inflight. The per-accessory HomeKit reset above stays unconditional - only this shared MQTT topic
-      // has the ownership question. With no package camera the sibling probe simply finds nothing, so a lone camera always publishes its reset.
-      const siblingId = (protectDevice.id === protectDevice.mac) ? packageCameraId(protectDevice.mac) : protectDevice.mac;
-
-      if(!this.hasInflightMotion(siblingId)) {
-
-        this.nvr.mqtt?.publishGuarded(mqttTopic(protectDevice.mac, mqttTopics.motion.topic), "false");
-      }
-    }, protectDevice.hints.motionDuration * 1000);
 
     // We build a unified list of the object events we're interested in: legacy smart detections first, followed by thumbnail-based detections.
     const smartEvents: SmartDetectEventItem[] = [];

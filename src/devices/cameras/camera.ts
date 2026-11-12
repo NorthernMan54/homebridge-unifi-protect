@@ -1087,6 +1087,13 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
    * separate and so do we. Every consumer reads it through this one method - the occupancy list, the license-plate terms, the per-type prune, and the per-type add - so
    * "which detections does this camera deliver?" has a single answer.
    */
+  // The smart detection types the user has selected to trip this camera's HomeKit motion sensor: the Motion.SmartDetect selection, read against every type this camera
+  // delivers. A bare enable selects every delivered type. Contact sensors and occupancy keep their own selections and are unaffected.
+  public smartMotionTypes(): ReadonlySet<string> {
+
+    return new Set(this.getFeatureList("Motion.SmartDetect", [...this.deliveredSmartDetectTypes()]));
+  }
+
   private deliveredSmartDetectTypes(): ReadonlySet<string> {
 
     return new Set([ ...this.ufp.featureFlags.smartDetectAudioTypes.filter(type => this.ufp.smartDetectSettings.audioTypes.includes(type)),
