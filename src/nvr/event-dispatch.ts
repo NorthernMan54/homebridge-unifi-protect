@@ -8,6 +8,7 @@ import type { HomebridgePluginLogging, Nullable } from "homebridge-plugin-utils"
 import { PROTECT_DOORBELL_AUTHSENSOR_DURATION, PROTECT_DOORBELL_TRIGGER_DURATION } from "../settings.ts";
 import { ProtectReservedNames, packageCameraId } from "../types.ts";
 import { TimerRegistry, mqttTopic, resolveMqttTopic } from "homebridge-plugin-utils";
+import { recordFrames, replayEvents } from "./event-capture.ts";
 import type { FirehoseDispatchPayload } from "../diagnostics.ts";
 import type { ProtectCamera } from "../devices/cameras/camera.ts";
 import type { ProtectDevice } from "../devices/device.ts";
@@ -87,7 +88,24 @@ export class ProtectEventDispatch {
   // return).
   public async run(signal: AbortSignal): Promise<void> {
 
-    for await(const event of this.nvr.client.events({ signal })) {
+    // Developer hooks (see event-capture.ts): record the raw firehose alongside the live router, or replace the live events with a recorded capture.
+    if(process.env["UFP_RECORD"]) {
+
+      this.log.warn("Recording the Protect event stream to %s.", process.env["UFP_RECORD"]);
+      void recordFrames(this.nvr.client, this.nvr.ufp.mac, process.env["UFP_RECORD"], signal)
+        .catch((error: unknown) => this.log.error("Event recording failed: %s", error));
+    }
+
+    const replayFile = process.env["UFP_REPLAY"];
+
+    if(replayFile) {
+
+      this.log.warn("Replaying the Protect event stream from %s.", replayFile);
+    }
+
+    const source = replayFile ? replayEvents(replayFile, this.nvr.ufp.mac, signal, Number(process.env["UFP_REPLAY_SPEED"] ?? 1)) : this.nvr.client.events({ signal });
+
+    for await(const event of source) {
 
       switch(event.kind) {
 
